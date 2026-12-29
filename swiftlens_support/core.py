@@ -6,7 +6,7 @@ import re
 import base64
 import struct
 from functools import lru_cache
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 _U56 = (1 << 56) - 1
 _IMMORTAL_STRING_BIAS = 0x20
@@ -806,20 +806,6 @@ _FLOAT_PARAMS = {
     "requestWithURL:cachePolicy:timeoutInterval:": (2,),
     "performSelector:withObject:afterDelay:": (2,),
 }
-_FLOAT_LOCAL_RE = re.compile(r"(?:^\s*|[(,]\s*)(?:double|float|CGFloat|__n128)\s+([A-Za-z_]\w*)(?=\s*[;,)])")
-
-
-def float_locals(plain_lines: Sequence[str]) -> frozenset:
-    """Names of the floating-point parameters and locals of a function."""
-    names, in_body = set(), False
-    for line in plain_lines:
-        if line.strip() == "{":
-            in_body = True
-        elif in_body and line.strip() and not _LOCAL_DECL_LINE_RE.match(line):
-            break
-        names.update(_FLOAT_LOCAL_RE.findall(line.split("//")[0]))
-    return frozenset(names)
-
 
 def _register_class(arg: str, floats: Iterable[str]) -> Optional[str]:
     """Whether an argument is passed as "float" or "general", or None if the text does not tell."""
@@ -840,14 +826,18 @@ def _register_class(arg: str, floats: Iterable[str]) -> Optional[str]:
 
 
 def _order_send_args(
-    selector: str, args: Sequence[str], floats: Iterable[str]
+    selector: str, args: Sequence[str], floats: Iterable[str], kinds: Optional[Sequence[Optional[str]]] = None
 ) -> Optional[Sequence[str]]:
     """Arguments in selector order, or None if the order cannot be known.
 
     Without a prototype, Hex-Rays lists the general-purpose registers of an arm64 call first
     and the floating-point registers after them, whatever the selector says.
     """
-    kinds = [_register_class(a, floats) for a in args]
+    if kinds and set(kinds) == {"typed"}:
+        return args
+    if kinds and not set(kinds) <= {"general", "float"}:
+        return None
+    kinds = kinds or [_register_class(a, floats) for a in args]
     params = _FLOAT_PARAMS.get(selector)
     if params is None:
         if "float" not in kinds or set(kinds) == {"float"}:
@@ -865,14 +855,17 @@ def _order_send_args(
     return args if fits(params) else None
 
 
-def _format_objc_send(recv: str, selector: str, args: Sequence[str], floats: Iterable[str] = ()) -> str:
+def _format_objc_send(
+    recv: str, selector: str, args: Sequence[str], floats: Iterable[str] = (), sends: Optional[Dict] = None
+) -> str:
     """Render a message send without ever dropping a selector label or an argument."""
     if ":" not in selector:
         return "%s.%s(%s)" % (recv, selector, ", ".join(args))
     parts = selector.split(":")[:-1]
     if len(parts) == 1:
         return "%s.%s(%s)" % (recv, parts[0], ", ".join(args))
-    ordered = _order_send_args(selector, args, floats) if len(parts) == len(args) and all(parts) else None
+    kinds = (sends or {}).get((selector, len(args)))
+    ordered = _order_send_args(selector, args, floats, kinds) if len(parts) == len(args) and all(parts) else None
     if ordered is not None:
         args = ordered
         labeled = [args[0]] + ["%s: %s" % (p, v) for p, v in zip(parts[1:], args[1:])]
@@ -880,7 +873,9 @@ def _format_objc_send(recv: str, selector: str, args: Sequence[str], floats: Ite
     return "[%s %s](%s)" % (recv, selector, ", ".join(args))
 
 
-def _rewrite_objc_msgsend_calls(text: str, floats: Iterable[str] = ()) -> str:
+def _rewrite_objc_msgsend_calls(
+    text: str, floats: Iterable[str] = (), sends: Optional[Dict] = None
+) -> str:
     """Rewrite `objc_msgSend(recv, "sel:arg:", a, b)` -> `recv.sel(a, arg: b)`."""
     needle = "objc_msgSend("
     search_end = len(text)
@@ -912,7 +907,7 @@ def _rewrite_objc_msgsend_calls(text: str, floats: Iterable[str] = ()) -> str:
         if not selector.strip(":"):
             search_end = idx
             continue
-        call_repr = _format_objc_send(recv, selector, rest, floats)
+        call_repr = _format_objc_send(recv, selector, rest, floats, sends)
 
         text = text[:idx] + call_repr + text[close_idx + 1 :]
         search_end = len(text)
@@ -1031,7 +1026,9 @@ def parse_pseudocode_uint64(token_expr: str) -> Optional[int]:
     return (total & 0xFFFFFFFFFFFFFFFF) if matched_any else None
 
 
-def _rewrite_objc_msgsend_super_calls(text: str, floats: Iterable[str] = ()) -> str:
+def _rewrite_objc_msgsend_super_calls(
+    text: str, floats: Iterable[str] = (), sends: Optional[Dict] = None
+) -> str:
     """Rewrite `objc_msgSendSuper2(&v15, "viewWillAppear:", a)` -> `super.viewWillAppear(a)`."""
     for fn_name in ("objc_msgSendSuper2", "objc_msgSendSuper"):
         needle = fn_name + "("
@@ -1061,7 +1058,7 @@ def _rewrite_objc_msgsend_super_calls(text: str, floats: Iterable[str] = ()) -> 
             if not selector.strip(":"):
                 search_end = idx
                 continue
-            call_repr = _format_objc_send("super", selector, rest, floats)
+            call_repr = _format_objc_send("super", selector, rest, floats, sends)
             text = text[:idx] + call_repr + text[close_idx + 1 :]
             search_end = len(text)
     return text
@@ -1508,6 +1505,7 @@ def simplify_pseudocode_line(
     plain_line: str,
     inline_pairs: Sequence[Tuple[int, int, str]] = (),
     floats: Iterable[str] = (),
+    sends: Optional[Dict] = None,
 ) -> Tuple[str, bool]:
     """Transform a Hex-Rays C pseudocode line into cleaner Swift/ObjC-like syntax."""
     if not plain_line:
@@ -1598,10 +1596,10 @@ def simplify_pseudocode_line(
 
     # 6. Rewrite objc_msgSend & objc_msgSendSuper2
     if "objc_msgSendSuper" in code:
-        code = _rewrite_objc_msgsend_super_calls(code, floats)
+        code = _rewrite_objc_msgsend_super_calls(code, floats, sends)
     if "objc_msgSend(" in code:
         code = code.replace("_objc_msgSend(", "objc_msgSend(")
-        code = _rewrite_objc_msgsend_calls(code, floats)
+        code = _rewrite_objc_msgsend_calls(code, floats, sends)
 
     # 6b. Strip IDA 9.5 synthetic `a1: `, `a2: `, ... parameter labels (keep real ObjC/Swift labels)
     if ": " in code:
@@ -1945,8 +1943,8 @@ _VWT_ASSIGN_DESTROY_CALL_RE = re.compile(
     r"^\s*([A-Za-z_]\w*)\s*=\s*\(\([A-Za-z0-9_*\s]+\([A-Za-z0-9_*\s]+\)\([^)]*Swift::Metadata\s*\*\)\)\s*[A-Za-z_]\w*->destroy\)\([^;]+\)\s*;\s*$"
 )
 _LOCAL_DECL_LINE_RE = re.compile(
-    r"^\s*(?!(?:return|goto)\b)(?:const\s+|unsigned\s+|signed\s+|struct\s+)*[A-Za-z_][A-Za-z0-9_:]*[\s\*]+"
-    r"(?:\(\s*[A-Za-z_]*\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\([^;]*\)|([A-Za-z_]\w*)(?:\[[0-9]+\])?)\s*;\s*(?://.*)?$"
+    r"^\s*(?!(?:return|goto)\b)(?:const\s+|unsigned\s+|signed\s+|struct\s+)*[A-Za-z_$][A-Za-z0-9_:$]*[\s\*]+"
+    r"(?:\(\s*[A-Za-z_]*\s*\*+\s*([A-Za-z_]\w*)\s*\)\s*\([^;]*\)|([A-Za-z_]\w*)(?:\[[0-9]+\])?)\s*;\s*(?://.*)?$"
 )
 _PROLOGUE_DEAD_ASSIGN_RE = re.compile(
     r"^\s*([A-Za-z_]\w*)\s*=\s*(?:\([A-Za-z0-9_*:\s]+\)\s*)?(?:"
@@ -2037,7 +2035,6 @@ def _count_all_lhs_writes(items: Sequence[Tuple[str, int]], start_idx: int) -> D
     return writes
 
 
-_STACK_OFFSET_RE = re.compile(r"\[(?:xsp|rsp|esp|sp)\+([0-9A-Fa-f]+)h\]")
 _TYPE_SIZES = (
     (re.compile(r"\*"), 8),
     (re.compile(r"\b(?:_BYTE|char|bool|BOOL|__int8|_BOOL1)\b"), 1),
@@ -2049,37 +2046,94 @@ _TYPE_SIZES = (
 )
 
 
-def _parse_stack_decls(
-    items: Sequence[Tuple[str, int]], body_open: int, stmt_start: int
-) -> List[Tuple[int, Optional[int], str, bool]]:
-    """Return `(offset, size or None if unknown, name, is_array)` of stack locals by offset."""
-    decls = []
-    for txt, _ in items[body_open:stmt_start]:
-        m_d = _LOCAL_DECL_LINE_RE.match(txt)
-        m_o = _STACK_OFFSET_RE.search(txt)
-        if not m_d or not m_o:
-            continue
-        name = m_d.group(1) or m_d.group(2)
-        decl = txt.split("//")[0]
-        count = 1
-        m_arr = re.search(r"\[(\d+)\]\s*;", decl)
-        if m_arr:
-            count = int(m_arr.group(1))
+_FLOAT_LOCAL_RE = re.compile(r"(?:^\s*|[(,]\s*)(?:double|float|CGFloat|__n128)\s+([A-Za-z_]\w*)(?=\s*[;,)])")
+_STACK_LOCATION_RE = re.compile(r"//\s*\[(?:xsp|rsp|esp|sp)([+-])([0-9A-Fa-f]+)h\]")
+_REGISTER_LOCATION_RE = re.compile(r"//\s*[xw](\d+)(?![\w.:])")
+# Other registers, flags, register pairs, and structs scattered over registers only.
+_OTHER_REGISTER = (
+    r"(?:[xwvqdshbt]\d+|kr[0-9A-F]+|[zcnvospa]f|cc|off|fp|lr|sp"
+    r"|[re]?[abcd]x|[abcd][lh]|[re]?(?:si|di|bp|sp)|(?:si|di|bp|sp)l|r\d+[dwb]?|[xyz]mm\d+|st\d+)"
+)
+_OTHER_LOCATION_RE = re.compile(
+    r"//\s*(?:%s(?:_\d+)?(?:\^\d+)?|[0-9A-F]+:%s(?:_\d+)?\.\d+(?:,[0-9A-F]+:%s(?:_\d+)?\.\d+)*)(?=\s|$)"
+    % ((_OTHER_REGISTER,) * 3)
+)
+
+
+class Local(NamedTuple):
+    """Where a local variable lives. `kind` is "stack", "register", "other" or "unknown"."""
+
+    kind: str
+    position: int = 0  # stack offset or number of a general-purpose register
+    size: Optional[int] = None
+    is_array: bool = False
+
+
+class FunctionFacts(NamedTuple):
+    """What has to be known about a function before any of its lines may be hidden."""
+
+    floats: FrozenSet[str]
+    locals: Dict[str, Local]
+    reliable: bool  # False if the location of any declared local is unknown
+    # (selector, argument count) -> how each argument is passed: "general" or "float" register,
+    # "typed" by a prototype, or None if unknown. The whole value is None if calls disagree.
+    sends: Dict[Tuple[str, int], Optional[Tuple[Optional[str], ...]]] = {}
+
+
+_DECLARED_NAME_RE = re.compile(r"^\s+\S.*?\b([A-Za-z_]\w*)\)?(?:\[\d+\])*(?:\([^;]*\))?;")
+
+
+def declared_locals(plain_lines: Sequence[str]) -> Tuple[Dict[str, str], bool]:
+    """Declaration line of every local variable, and whether all declarations could be read."""
+    out: Dict[str, str] = {}
+    start = next((i + 1 for i, t in enumerate(plain_lines) if t.strip() == "{"), len(plain_lines))
+    body = plain_lines[start:]
+    if not any(not line.strip() for line in body):
+        return out, not any(_LOCAL_DECL_LINE_RE.match(line) for line in body[:1])  # no locals
+    for line in body:
+        if not line.strip():
+            return out, True  # a blank line separates the declarations from the code
+        m = _DECLARED_NAME_RE.match(line)
+        if not m or not (_LOCAL_DECL_LINE_RE.match(line) or re.search(r";\s*//", line)):
+            break
+        out[m.group(1)] = line
+    return out, False
+
+
+def facts_from_text(plain_lines: Sequence[str]) -> FunctionFacts:
+    """Read the facts from the declarations and their location comments."""
+    declared, complete = declared_locals(plain_lines)
+    found: Dict[str, Local] = {}
+    for name, line in declared.items():
+        decl = line.split("//")[0]
+        m_array = re.search(r"\[(\d+)\]\s*;", decl)
+        count = int(m_array.group(1)) if m_array else 1
         size = next((sz * count for rx, sz in _TYPE_SIZES if rx.search(decl)), None)
-        decls.append((int(m_o.group(1), 16), size, name, bool(m_arr)))
-    return sorted(decls, key=lambda d: d[0])
+        m_stack, m_register = _STACK_LOCATION_RE.search(line), _REGISTER_LOCATION_RE.search(line)
+        if m_stack:
+            kind, position = "stack", int(m_stack.group(1) + m_stack.group(2), 16)
+        elif m_register:
+            kind, position = "register", int(m_register.group(1))
+        else:
+            kind, position = "other" if _OTHER_LOCATION_RE.search(line) else "unknown", 0
+        found[name] = Local(kind, position, size, bool(m_array))
+    head = [t for t in plain_lines[: next((i for i, t in enumerate(plain_lines) if t.strip() == "{"), 0)]]
+    floats = {n for t in head + list(declared.values()) for n in _FLOAT_LOCAL_RE.findall(t.split("//")[0])}
+    return FunctionFacts(frozenset(floats), found, complete and all(v.kind != "unknown" for v in found.values()))
 
 
 def _find_protected_stack_block_vars(
     items: Sequence[Tuple[str, int]],
-    body_open: int,
     stmt_start: int,
+    facts: FunctionFacts,
 ) -> set:
     """Stack variables whose stores may be read through memory although their name is never used.
 
     Hex-Rays splits blocks and structs on the stack into separate locals and passes only the
     address of the first one, so everything contiguous with an escaping base must be kept.
     """
+    if not facts.reliable:
+        return set(facts.locals)
     fn_rhs_re = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*(?:&?\s*)?(?:sub_|nullsub_)[0-9A-Fa-f]+\s*;\s*$")
     protected = set()
     body = []
@@ -2090,23 +2144,24 @@ def _find_protected_stack_block_vars(
         code, _ = _split_code_and_comment(txt)
         body.append(_blank_literals(code))
     text = "\n".join(body)
-    registers = {}
-    for txt, _ in items[body_open:stmt_start]:
-        m_reg = re.search(r"\b([A-Za-z_]\w*);\s*// [xw](\d+)\b", txt)
-        if m_reg:
-            registers.setdefault(int(m_reg.group(2)), set()).add(m_reg.group(1))
     one_word = r"(?:_QWORD|_DWORD|_WORD|_BYTE|double|float|CGFloat|id|(?:unsigned )?__int\d\d?|[^()]*\*) \*"
     for base in re.findall(r"\*\((?!%s\))[^()]+\*\)&([A-Za-z_]\w*)" % one_word, text):
         # Both words are read, and the second one is a separate local in the next register.
-        for reg, names in registers.items():
-            if base in names:
-                protected |= registers.get(reg + 1, set())
+        first = facts.locals.get(base)
+        if first and first.kind == "register":
+            protected.update(
+                n for n, v in facts.locals.items() if v.kind == "register" and v.position == first.position + 1
+            )
     addressed = set(re.findall(r"&\s*([A-Za-z_]\w*)", text))
     # An array decays to its address when it is mentioned without a subscript.
     bare = set(re.findall(r"(?<![\w.>])([A-Za-z_]\w*)\b(?!\s*\[)", text))
 
     reach: Optional[int] = None  # end offset of the current escaping object
-    decls = _parse_stack_decls(items, body_open, stmt_start)
+    decls = sorted(
+        ((v.position, v.size, n, v.is_array) for n, v in facts.locals.items() if v.kind == "stack"),
+        key=lambda d: d[0],
+    )
+    escaping = []
     for pos, (off, size, name, is_array) in enumerate(decls):
         if size is None:
             size = decls[pos + 1][0] - off if pos + 1 < len(decls) else 0
@@ -2115,9 +2170,14 @@ def _find_protected_stack_block_vars(
         if contiguous:
             protected.add(name)
         if contiguous or name in addressed or (is_array and name in bare):
+            escaping.append((off, off + size, name))
             reach = max(reach or 0, off + size) if contiguous else off + size
         else:
             reach = None
+    for off, size, name, _ in decls:
+        # A union member that starts before the escaping one.
+        if any(off < end and start < off + (size or 1) and name != other for start, end, other in escaping):
+            protected.add(name)
     return protected
 
 
@@ -2225,12 +2285,15 @@ def _fold_gcd_call(
     done: List[Tuple[str, int]],
     call: Tuple[str, int],
     following: Sequence[Tuple[str, int]],
+    facts: FunctionFacts,
 ) -> Optional[List[Tuple[str, int]]]:
     """Fold the block setup in front of a GCD call; None unless the block is fully understood.
 
     A setup line is removed only if it is known boilerplate and defines nothing that a
     remaining line still reads.
     """
+    if not facts.reliable:
+        return None  # a capture may live in a local whose place is unknown
     txt, oidx = call
     m_call = _GCD_ASYNC_RE.search(txt)
     if not m_call:
@@ -2249,7 +2312,7 @@ def _fold_gcd_call(
         group = args[0]
 
     body_open = next((i + 1 for i, (t, _) in enumerate(done) if t.strip() == "{"), 0)
-    offsets = {n: off for off, _, n, _ in _parse_stack_decls(done, body_open, len(done))}
+    offsets = {n: v.position for n, v in facts.locals.items() if v.kind == "stack"}
     stmt_start = body_open
     declared = set()
     while stmt_start < len(done):
@@ -2464,7 +2527,7 @@ def _fold_gcd_call(
         kept = [it for i, it in enumerate(done) if i not in removable]
         needed |= {
             v
-            for v in _find_protected_stack_block_vars(kept + list(following), body_open, stmt_start)
+            for v in _find_protected_stack_block_vars(kept + list(following), stmt_start, facts)
             if v != base and _slot_of(v, None) is None and v in offsets
         }
         back = set()
@@ -2524,6 +2587,7 @@ def _count_body_usages(seq: Sequence[Tuple[str, int]], start_i: int) -> Dict[str
 
 def apply_clean_structural_passes(
     plain_lines: Sequence[str],
+    facts: Optional[FunctionFacts] = None,
 ) -> List[Tuple[str, int]]:
     """Run whole-function Swift ABI & iOS semantic passes on line-cleaned pseudocode.
 
@@ -2534,6 +2598,8 @@ def apply_clean_structural_passes(
     if n == 0:
         return []
 
+    if facts is None:
+        facts = facts_from_text(plain_lines)
     items: List[Tuple[str, int]] = [(plain_lines[i], i) for i in range(n)]
     branch_bodies = {i for i in range(n) if ";" in plain_lines[i] and is_branch_body(plain_lines, i)}
 
@@ -2556,6 +2622,7 @@ def apply_clean_structural_passes(
     # Pass 1: Safe Indirect OBJC_IVAR offset (both `$_` and `___`) & property-pointer propagation
     # ------------------------------------------------------------------
     _, st0 = _locate_stmt_start(items)
+    protected_vars = _find_protected_stack_block_vars(items, st0, facts)
     write_counts = _count_all_lhs_writes(items, st0)
 
     ivar_vars: Dict[str, str] = {}
@@ -2635,7 +2702,7 @@ def apply_clean_structural_passes(
                 updated.append((text, oidx))
         # An offset variable may go only once every use of it has been rewritten.
         rest = [t for t, _ in updated[st0:] if not _IVAR_TOKEN_ASSIGN_RE.match(t)]
-        unused = {v for v in ivar_vars if not any(re.search(r"\b" + re.escape(v) + r"\b", t) for t in rest)}
+        unused = {v for v in ivar_vars if v not in protected_vars and not any(re.search(r"\b" + re.escape(v) + r"\b", t) for t in rest)}
         items = []
         for text, oidx in updated:
             m = _IVAR_TOKEN_ASSIGN_RE.match(text)
@@ -2700,11 +2767,17 @@ def apply_clean_structural_passes(
 
     _, st_b = _locate_stmt_start(items)
     w_counts_b = _count_all_lhs_writes(items, st_b)
+    protected_vars = _find_protected_stack_block_vars(items, st_b, facts)
     bool_eq_re = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*(\([^;]+?\)\s*==\s*\"[^\"]*\")\s*;\s*$")
     bool_eq_map: Dict[str, str] = {}
     for pos_b, (txt, oidx) in enumerate(items[st_b:], st_b):
         mb = bool_eq_re.match(txt)
-        if mb and oidx not in branch_bodies and w_counts_b.get(mb.group(1), 0) == 1:
+        if (
+            mb
+            and oidx not in branch_bodies
+            and mb.group(1) not in protected_vars
+            and w_counts_b.get(mb.group(1), 0) == 1
+        ):
             # The comparison may be moved only if nothing can change its operands.
             operands = re.findall(r"[A-Za-z_]\w*", mb.group(2).split("==")[0])
             later_writes = _count_all_lhs_writes(items, pos_b + 1)
@@ -2788,9 +2861,10 @@ def apply_clean_structural_passes(
 
     # The bridged words are redundant only if the folded comparisons were their sole users.
     _, st_br = _locate_stmt_start(items)
+    protected_vars = _find_protected_stack_block_vars(items, st_br, facts)
     for lo_var, hi_var in bridged_pair_to_src:
         uses = _count_body_usages(items, st_br)
-        if uses.get(lo_var, 0) == 1 and uses.get(hi_var, 0) == 1:
+        if uses.get(lo_var, 0) == 1 and uses.get(hi_var, 0) == 1 and not protected_vars & {lo_var, hi_var}:
             items = [
                 it
                 for pos, it in enumerate(items)
@@ -2964,7 +3038,7 @@ def apply_clean_structural_passes(
     while k < len(items):
         txt, oidx = items[k]
         if "`OS_dispatch_queue.async" in txt:
-            folded = _fold_gcd_call(p4_items, items[k], items[k + 1 :])
+            folded = _fold_gcd_call(p4_items, items[k], items[k + 1 :], facts)
             if folded is not None:
                 p4_items = folded
                 k += 1
@@ -2980,7 +3054,7 @@ def apply_clean_structural_passes(
     #         and trivial goto thunks — WITH closure / stack-block protection!
     # ------------------------------------------------------------------
     b_open_p5, stmt_start = _locate_stmt_start(items)
-    protected_vars = _find_protected_stack_block_vars(items, b_open_p5, stmt_start)
+    protected_vars = _find_protected_stack_block_vars(items, stmt_start, facts)
 
     usages = _count_body_usages(items, stmt_start)
     p5_items: List[Tuple[str, int]] = []
@@ -3013,7 +3087,11 @@ def apply_clean_structural_passes(
 
     meta_self_aliases: Dict[str, str] = {}
     for var_k, rhs_list in all_lhs_assigns.items():
-        if len(rhs_list) == 1 and re.match(r"^[A-Za-z_][A-Za-z0-9_.]*\.self$", rhs_list[0]):
+        if (
+            len(rhs_list) == 1
+            and var_k not in protected_vars
+            and re.match(r"^[A-Za-z_][A-Za-z0-9_.]*\.self$", rhs_list[0])
+        ):
             if var_k.endswith("_md") or re.match(r"^[A-Za-z_]\w*_md_\d+$", var_k) or (var_k.startswith("v") and var_k[1:].isdigit()):
                 used_for_vwt = any(("%s[-1]" % var_k) in t for t, _ in items[st_idx_alias:])
                 if not used_for_vwt:
@@ -3203,7 +3281,7 @@ def apply_clean_structural_passes(
 
     for _ in range(5):
         b_open_p6, st_idx = _locate_stmt_start(items)
-        protected_vars = _find_protected_stack_block_vars(items, b_open_p6, st_idx)
+        protected_vars = _find_protected_stack_block_vars(items, st_idx, facts)
         usages = _count_body_usages(items, st_idx)
 
         lhs_write_occurrences: Dict[str, int] = {}
@@ -3262,7 +3340,7 @@ def apply_clean_structural_passes(
     items = p6_clean
 
     body_open, st_idx = _locate_stmt_start(items)
-    protected_vars = _find_protected_stack_block_vars(items, body_open, st_idx)
+    protected_vars = _find_protected_stack_block_vars(items, st_idx, facts)
     final_usages = _count_body_usages(items, st_idx)
     final_items: List[Tuple[str, int]] = []
     for idx_cur, (txt, oidx) in enumerate(items):

@@ -3,7 +3,7 @@
   "IDAMetadataDescriptorVersion": 1,
   "plugin": {
     "name": "SwiftLens",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "entryPoint": "swiftlens.py",
     "description": "Turns Hex-Rays output for Swift and Objective-C into readable pseudocode: recovered strings, folded blocks, os_log and runtime noise.",
     "license": "MIT",

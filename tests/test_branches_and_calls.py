@@ -5,7 +5,7 @@ import unittest
 from swiftlens_support.apple_idioms import fold_apple_idioms
 from swiftlens_support.core import (
     apply_clean_structural_passes,
-    float_locals,
+    facts_from_text,
     is_branch_body,
     rewrite_split_swift_string_lines,
     simplify_pseudocode_line,
@@ -204,7 +204,7 @@ class ArgumentOrderTests(unittest.TestCase):
 
     def test_float_locals(self):
         self.assertEqual(
-            float_locals([
+            facts_from_text([
                 "void __cdecl -[Panel show:after:](Panel *self, SEL a2, id a3, double a4)",
                 "{",
                 "  double v5; // d8",
@@ -213,7 +213,7 @@ class ArgumentOrderTests(unittest.TestCase):
                 "",
                 "  v6 = f(double v9);",
                 "}",
-            ]),
+            ]).floats,
             {"a4", "v5", "v7"},
         )
 

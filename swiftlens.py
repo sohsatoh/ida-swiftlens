@@ -40,7 +40,10 @@ from swiftlens_support.core import (
     decode_swift_string_words,
     decode_utf8,
     field_descriptor_kind,
-    float_locals,
+    FunctionFacts,
+    Local,
+    declared_locals,
+    facts_from_text,
     hides_last_ivar_mention,
     is_arc_noise_line,
     is_branch_body,
@@ -801,6 +804,93 @@ def _annotate_cfunc(cfunc, fn=None, include_data_xrefs=True):
     }
 
 
+class _SendVisitor(ida_hexrays.ctree_visitor_t):
+    """Record how every argument of an Objective-C message send is passed."""
+
+    def __init__(self):
+        super(_SendVisitor, self).__init__(ida_hexrays.CV_FAST)
+        self.sends = {}
+
+    def visit_expr(self, expr):
+        if expr.op == ida_hexrays.cot_call and len(expr.a) >= 4:
+            try:
+                self._record(expr)
+            except Exception as exc:
+                _log("cannot read the call at 0x%X: %s" % (int(expr.ea), exc))
+        return 0
+
+    def _record(self, expr):
+        sel = expr.a[1]
+        while sel.op in (ida_hexrays.cot_cast, ida_hexrays.cot_ref):
+            sel = sel.x
+        if sel.op == ida_hexrays.cot_str:
+            name = str(sel.string)
+        elif sel.op == ida_hexrays.cot_obj:
+            raw = ida_bytes.get_strlit_contents(sel.obj_ea, -1, ida_nalt.STRTYPE_C)
+            name = raw.decode("utf-8", "replace") if raw else ""
+        else:
+            return
+        kinds = tuple(_passing(arg) for arg in list(expr.a)[2:])
+        key = (name, len(kinds))
+        self.sends[key] = kinds if self.sends.get(key, kinds) == kinds else None
+
+
+def _passing(arg):
+    """How an argument is passed, or None if that is unknown.
+
+    The decompiler gives a variadic argument the formal type of its register: an integer or
+    `double`. The type of the expression itself can differ, as in `v5.n128_u64[0]`.
+    """
+    formal = arg.formal_type
+    if not formal.present() or formal.is_udt():
+        return None
+    if not arg.is_vararg:
+        return "typed"
+    return "float" if formal.is_floating() else "general"
+
+
+def _is_float_type(tif):
+    return tif.is_floating() or str(tif) == "__n128"
+
+
+def _local_from_lvar(lvar):
+    where = lvar.location
+    size = None if lvar.is_unknown_width else int(lvar.width)
+    is_array = bool(lvar.type().is_array())
+    if where.is_stkoff():
+        return Local("stack", int(where.stkoff()), size, is_array)
+    if where.is_scattered():
+        parts = [(int(p.stkoff()), int(p.size)) for p in where.scattered() if p.is_stkoff()]
+        if parts:
+            start = min(off for off, _ in parts)
+            return Local("stack", start, max(off + n for off, n in parts) - start, is_array)
+    elif where.is_reg1():
+        m = re.match(r"[xw](\d+)$", ida_hexrays.get_mreg_name(where.reg1(), lvar.width) or "")
+        if m:
+            return Local("register", int(m.group(1)), size, is_array)
+    elif not (where.is_reg2() or where.is_ea()):
+        return Local("unknown")
+    return Local("other", 0, size, is_array)
+
+
+def _function_facts(cfunc, plain_lines):
+    """Types and locations from the decompiler, or from the text if they cannot be read."""
+    try:
+        lvars = [lvar for lvar in cfunc.get_lvars() if lvar.name]
+        found = {str(lvar.name): _local_from_lvar(lvar) for lvar in lvars}
+        floats = frozenset(str(lvar.name) for lvar in lvars if _is_float_type(lvar.type()))
+        visitor = _SendVisitor()
+        visitor.apply_to(cfunc.body, None)
+        declared, complete = declared_locals(plain_lines)
+        if not set(declared) <= set(found):
+            raise ValueError("a declared local is missing")
+        reliable = complete and all(found[name].kind != "unknown" for name in declared)
+        return FunctionFacts(floats, found, reliable, visitor.sends)
+    except Exception as exc:
+        _log("reading declarations as text for 0x%X: %s" % (int(cfunc.entry_ea), exc))
+        return facts_from_text(plain_lines)
+
+
 def _apply_pseudocode_display_filters(cfunc):
     """Swift-like Clean Mode (line + whole-function structural passes) + silent ARC hiding.
 
@@ -865,7 +955,7 @@ def _apply_pseudocode_display_filters(cfunc):
             )
 
         if _CLEAN_MODE:
-            floats = float_locals(plain_lines)
+            facts = _function_facts(cfunc, plain_lines)
             # Stage 1: Line & multi-line expression simplification + tag extraction
             stage1_records = []  # list of (plain_text, orig_tagged_str, lead_addr, token_tags, bgcolor, was_changed)
             func_token_tags = {}
@@ -900,7 +990,7 @@ def _apply_pseudocode_display_filters(cfunc):
                         modified = True
                         i = next_i
                         continue
-                    cleaned, changed = simplify_pseudocode_line(merged_plain, inline_pairs, floats)
+                    cleaned, changed = simplify_pseudocode_line(merged_plain, inline_pairs, facts.floats, facts.sends)
                     if changed:
                         lead_addr = ""
                         merged_tags = {}
@@ -921,7 +1011,7 @@ def _apply_pseudocode_display_filters(cfunc):
                     func_token_tags.setdefault(tok, sp)
 
                 base_plain = split_rewrites.get(i, plain)
-                cleaned, changed = simplify_pseudocode_line(base_plain, inline_pairs, floats)
+                cleaned, changed = simplify_pseudocode_line(base_plain, inline_pairs, facts.floats, facts.sends)
                 line_changed = (i in split_rewrites) or changed
                 if line_changed:
                     modified = True
@@ -930,7 +1020,9 @@ def _apply_pseudocode_display_filters(cfunc):
 
             # Stage 2: Whole-function structural passes (String bridge/cmp folding, GCD asyncAfter, dead var pruning)
             s1_plains = [rec[0] for rec in stage1_records]
-            struct_out = fold_apple_idioms(apply_clean_structural_passes(s1_plains), _read_constant_bytes)
+            struct_out = fold_apple_idioms(
+                apply_clean_structural_passes(s1_plains, facts), _read_constant_bytes, facts
+            )
             if len(struct_out) != len(s1_plains) or any(
                 txt != s1_plains[s1_idx] for txt, s1_idx in struct_out
             ):

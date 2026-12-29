@@ -18,7 +18,9 @@ from swiftlens_support.core import (
     _paren_balance,
     _split_code_and_comment,
     _split_top_level_args,
+    FunctionFacts,
     decode_swift_string_words,
+    facts_from_text,
     parse_pseudocode_uint64,
 )
 
@@ -36,15 +38,9 @@ _FUNC_RE = re.compile(r"^&?(?:[A-Za-z_][\w$.]*|`[^`]+`)$")
 class _Frame:
     """Stack slots of the function: name -> offset, and which names are arrays."""
 
-    def __init__(self, items: Items, body: int):
-        self.offsets: Dict[str, int] = {}
-        self.arrays = set()
-        for t, _ in items[:body]:
-            m = _DECL_RE.search(t)
-            if m:
-                self.offsets[m.group(1)] = int(m.group(2), 16)
-                if re.search(r"\b%s\[\d+\];" % re.escape(m.group(1)), t):
-                    self.arrays.add(m.group(1))
+    def __init__(self, facts: FunctionFacts):
+        self.offsets = {n: v.position for n, v in facts.locals.items() if v.kind == "stack"}
+        self.arrays = {n for n, v in facts.locals.items() if v.kind == "stack" and v.is_array}
 
     def writes_slot(self, m: re.Match) -> bool:
         """False if the target goes through the value of the variable, as in `*(_QWORD *)p = 1`."""
@@ -546,11 +542,13 @@ def _annotate_constant_strings(items: Items, body: int, read: Callable[[int, int
     return out
 
 
-def fold_apple_idioms(items: Sequence[Tuple[str, int]], read_memory: ReadMemory = None) -> Items:
+def fold_apple_idioms(
+    items: Sequence[Tuple[str, int]], read_memory: ReadMemory = None, facts: Optional[FunctionFacts] = None
+) -> Items:
     """Run all passes on `(line, origin)` pairs; the origin of a folded line is kept."""
     items = list(items)
     body = _body_start(items)
-    frame = _Frame(items, body)
+    frame = _Frame(facts or facts_from_text([t for t, _ in items]))
     hidden: set = set()
     i = body
     while i < len(items):
