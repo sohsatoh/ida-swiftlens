@@ -1,0 +1,16 @@
+{
+  "$schema": "https://hcli.docs.hex-rays.com/schemas/ida-plugin.json",
+  "IDAMetadataDescriptorVersion": 1,
+  "plugin": {
+    "name": "SwiftLens",
+    "version": "1.0.0",
+    "entryPoint": "swiftlens.py",
+    "description": "Turns Hex-Rays output for Swift and Objective-C into readable pseudocode: recovered strings, folded blocks, os_log and runtime noise.",
+    "license": "MIT",
+    "categories": ["decompilation"],
+    "keywords": ["swift", "objective-c", "ios", "macos", "hex-rays", "pseudocode", "strings"],
+    "idaVersions": ">=9.5",
+    "urls": { "repository": "https://github.com/sohsatoh/ida-swiftlens" },
+    "authors": [{ "name": "Soh Satoh", "email": "20023945+sohsatoh@users.noreply.github.com" }]
+  }
+}

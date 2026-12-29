@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+
+# IDA databases and logs
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.log
+
+# Binaries under analysis
+*.ipa
+*.dylib
+*.macho
