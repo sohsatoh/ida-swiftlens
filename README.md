@@ -1,58 +1,54 @@
 # SwiftLens
 
 SwiftLens makes Hex-Rays output for Swift and Objective-C binaries readable.
-It recovers Swift strings, folds compiler boilerplate such as block literals and
-`os_log` buffers, and hides retain/release noise while you read the pseudocode.
+It turns encoded Swift strings back into text, shows method calls and properties by
+name, and hides retain/release noise while you read the pseudocode.
 
 It works automatically: open a binary, press F5, and read.
 
 ## Example
 
-Objective-C, as printed by Hex-Rays (declarations omitted):
+Take this Swift method:
 
-```c
-v4 = objc_retain(a3);
-v5 = os_log_create(subsystem: "com.example.demo", category: "counter");
-if ( os_log_type_enabled(oslog: v5, type: OS_LOG_TYPE_DEFAULT) )
-{
-  total = self->_total;
-  v7 = 138543618;
-  v8 = v4;
-  v9 = 2048;
-  v10 = total;
-  _os_log_impl(
-    dso: (void *)&_mh_execute_header,
-    log: v5,
-    type: OS_LOG_TYPE_DEFAULT,
-    format: "start %{public}@ total=%ld",
-    buf: (uint8_t *)&v7,
-    size: 0x16u);
+```swift
+func delete() {
+    UserDefaults.standard.set("deleted", forKey: "account_state")
+    // ...
+    NotificationCenter.default.post(name: Notification.Name("AccountDeleted"), object: self)
 }
 ```
 
-The same code with SwiftLens:
+**Before:** Hex-Rays shows the strings as numbers, between retain and release calls.
 
 ```c
-v4 = a3;
-v5 = os_log_create(subsystem: "com.example.demo", category: "counter");
-if ( os_log_type_enabled(oslog: v5, type: OS_LOG_TYPE_DEFAULT) )
-{
-  total = self->_total;
-  os_log(v5, type: OS_LOG_TYPE_DEFAULT, "start %{public}@ total=%ld", v4, total);
-}
+v1 = (void *)objc_opt_self(a1: &OBJC_CLASS_$_NSUserDefaults);
+v2 = objc_retainAutoreleasedReturnValue(objc_msgSend(v1, "standardUserDefaults"));
+v3 = (void *)String._bridgeToObjectiveC()(a1: 0x646574656C6564LL, a2: isImmortal|isASCII|isSmall|smallCount7);
+v4 = (void *)String._bridgeToObjectiveC()(a1: 0x5F746E756F636361LL, a2: 0xED00006574617473LL);
+objc_msgSend(v2, "setObject:forKey:", v3, v4);
+objc_release(v2);
+objc_release(v3);
+objc_release(v4);
+// ...
+v11 = objc_retainAutoreleasedReturnValue(objc_msgSend((id)objc_opt_self(a1: &OBJC_CLASS_$_NSNotificationCenter), "defaultCenter"));
+v12 = (void *)String._bridgeToObjectiveC()(a1: 0x44746E756F636341LL, a2: 0xEE00646574656C65LL);
+objc_msgSend(v11, "postNotificationName:object:", v12, self);
+objc_release(v11);
+objc_release(v12);
 ```
 
-A Swift `switch` over a `String` becomes a list of comparisons with the real text:
+**After:** the same lines with SwiftLens.
 
 ```c
-if ( (a1, a2) == "settings" )
-{
-  return 1;
-}
-if ( (a1, a2) == "help" )
-{
-  return 2;
-}
+v1 = NSUserDefaults;
+v2 = v1.standardUserDefaults();
+v3 = "deleted";
+v4 = "account_state";
+v2.setObject(v3, forKey: v4);
+// ...
+v11 = NSNotificationCenter.defaultCenter();
+v12 = "AccountDeleted";
+v11.postNotificationName(v12, object: self);
 ```
 
 ## What it rewrites
